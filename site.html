@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hi‑Anime — Discover & Search</title>
+  <link rel="stylesheet" href="styles.css" />
+  <meta name="description" content="Anime browser using hi-anime-production API" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true" class="logo">
+        <path d="M12 2l2.09 6.26h6.58l-5.32 3.87 2.03 6.26L12 14.52 6.62 18.4l2.03-6.26L3.33 8.26h6.58L12 2z"></path>
+      </svg>
+      <span>Hi‑Anime</span>
+    </div>
+
+    <form id="searchForm" class="search">
+      <input id="searchInput" type="search" placeholder="Search anime..." autocomplete="off" />
+      <button id="searchBtn" type="submit" aria-label="Search">🔎</button>
+    </form>
+  </header>
+
+  <main class="app-main">
+    <section class="toolbar">
+      <h2 id="sectionTitle">Trending</h2>
+      <div class="filters">
+        <button class="chip" data-feed="trending">Trending</button>
+        <button class="chip" data-feed="popular">Popular</button>
+        <button class="chip" data-feed="top">Top Rated</button>
+        <button class="chip" data-feed="airing">Airing</button>
+      </div>
+    </section>
+
+    <section id="grid" class="grid" aria-live="polite"></section>
+
+    <div id="pager" class="pager hidden">
+      <button id="prevPage" disabled>‹ Prev</button>
+      <span id="pageInfo">Page 1</span>
+      <button id="nextPage">Next ›</button>
+    </div>
+
+    <div id="loading" class="loading hidden">
+      <div class="spinner"></div>
+      <p>Loading…</p>
+    </div>
+
+    <div id="empty" class="empty hidden">
+      <p>No results found.</p>
+    </div>
+
+    <div id="error" class="error hidden" role="alert">
+      <strong>Oops!</strong> <span id="errorMsg">Something went wrong.</span>
+    </div>
+  </main>
+
+  <!-- Details Drawer -->
+  <aside id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <button class="drawer-close" id="drawerClose" aria-label="Close">✕</button>
+      <div class="drawer-content">
+        <div class="drawer-poster">
+          <img id="drawerImage" alt="" />
+        </div>
+        <div class="drawer-body">
+          <h3 id="drawerTitle">Title</h3>
+          <p id="drawerMeta" class="muted"></p>
+          <p id="drawerDesc"></p>
+          <div id="drawerTags" class="tags"></div>
+          <div id="drawerEpisodes" class="episodes"></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <footer class="app-footer">
+    <p>Built with <code>hi-anime-production</code> API • Demo UI</p>
+  </footer>
+
+  <script>
+    /***********************
+     * CONFIG + UTILITIES  *
+     ***********************/
+    const API_BASE = 'https://hi-anime-production.up.railway.app';
+
+    // Try a list of endpoints until one works (2xx with non-empty data)
+    async function fetchFirstWorkingEndpoint(candidates, { params = {}, mapFn } = {}) {
+      const qs = (obj) => {
+        const u = new URLSearchParams();
+        for (const [k, v] of Object.entries(obj || {})) {
+          if (v !== undefined && v !== null && String(v).length) u.append(k, v);
+        }
+        return u.toString();
+      };
+
+      let lastError = null;
+      for (const path of candidates) {
+        try {
+          const url = path.includes('http') ? path :
+            API_BASE.replace(/\/+$/,'') + '/' + path.replace(/^\/+/, '');
+          const full = qs(params) ? `${url}?${qs(params)}` : url;
+
+          const res = await fetch(full);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+
+          // If a mapping is provided, project the shape
+          const out = typeof mapFn === 'function' ? mapFn(data) : data;
+          if (out && (
+                (Array.isArray(out) && out.length) ||
+                (!Array.isArray(out) && Object.keys(out).length)
+              )) {
+            return out;
+          }
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      if (lastError) throw lastError;
+      throw new Error('No working endpoint found.');
+    }
+
+    // Safe getters across common key aliases
+    const getAny = (obj, keys, fallback = undefined) => {
+      for (const k of keys) {
+        if (obj && typeof obj === 'object' && k in obj && obj[k] != null && obj[k] !== '') {
+          return obj[k];
+        }
+      }
+      return fallback;
+    };
+
+    // Field normalizer for various anime APIs
+    function normalizeAnime(item) {
+      const id = getAny(item, ['id', 'animeId', 'mal_id', '_id', 'slug', 'aniId', 'anime_id']);
+      const title = getAny(item, ['title', 'name', 'animeTitle', 'english', 'romaji', 'native']) ||
+                    getAny(item?.title, ['english','romaji','native','userPreferred']) ||
+                    'Untitled';
+      const image = getAny(item, ['image', 'poster', 'posterImage', 'cover', 'img', 'thumbnail', 'picture']) ||
+                    getAny(item?.images?.jpg || {}, ['image_url', 'large_image_url']);
+      const description = (getAny(item, ['description', 'synopsis', 'summary']) || '').toString();
+      const type = getAny(item, ['type', 'format']) || '';
+      const episodes = getAny(item, ['episodes', 'totalEpisodes', 'episodeCount']) ||
+                       getAny(item?.episodes, ['length']) || '';
+      const status = getAny(item, ['status']) || '';
+      const year = getAny(item, ['year', 'releaseDate', 'startDate']) ||
+                   getAny(item?.aired?.prop?.from || {}, ['year']);
+      const genres = getAny(item, ['genres', 'genre']) || [];
+      const rating = getAny(item, ['rating', 'score', 'avgRating', 'averageScore']);
+
+      return { id, title, image, description, type, episodes, status, year, genres, rating, _raw: item };
+    }
+
+    function normalizeList(data) {
+      // Try common list container shapes
+      const list = Array.isArray(data) ? data
+        : getAny(data, ['results', 'data', 'documents', 'anime', 'items', 'list']) || [];
+      return list.map(normalizeAnime);
+    }
+
+    function html(strings, ...vals) {
+      return strings.reduce((acc, s, i) => acc + s + (vals[i] ?? ''), '');
+    }
+
+    const $ = (sel, root = document) => root.querySelector(sel);
+    const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+    /***********************
+     * API ACCESS LAYERS   *
+     ***********************/
+    async function getFeed(kind, page = 1) {
+      // Adjust these candidates to the exact endpoints your API exposes
+      const candidatesByKind = {
+        trending: [
+          '/trending',
+          '/anime/trending',
+          '/top-airing',
+          '/popular',
+          '/home/trending'
+        ],
+        popular: [
+          '/popular',
+          '/anime/popular',
+          '/discover?sort=popularity',
+          '/home/popular'
+        ],
+        top: [
+          '/top',
+          '/top/anime',
+          '/anime/top',
+          '/discover?sort=score'
+        ],
+        airing: [
+          '/airing',
+          '/season/now',
+          '/anime/airing',
+          '/discover?status=airing'
+        ]
+      };
+      const candidates = candidatesByKind[kind] || candidatesByKind.trending;
+
+      const data = await fetchFirstWorkingEndpoint(candidates, {
+        params: { page },
+        mapFn: (d) => d
+      });
+      return { list: normalizeList(data) };
+    }
+
+    async function searchAnime(query, page = 1) {
+      const data = await fetchFirstWorkingEndpoint([
+        `/search`,
+        `/anime`,
+        `/search/anime`,
+        `/query`,
+        `/find`,
+      ], {
+        params: { q: query, query, search: query, keyword: query, page },
+        mapFn: (d) => d
+      });
+      return { list: normalizeList(data) };
+    }
+
+    async function getAnimeInfo(id) {
+      // Try common info endpoints
+      const data = await fetchFirstWorkingEndpoint([
+        `/info/${id}`,
+        `/anime/${id}`,
+        `/details/${id}`,
+        `/title/${id}`,
+      ]);
+      const base = normalizeAnime(data);
+
+      // Episodes may be inside details or a separate call
+      let episodes = [];
+      const inlined = getAny(data, ['episodes', 'episodeList']);
+      if (Array.isArray(inlined)) {
+        episodes = inlined;
+      } else {
+        try {
+          const eps = await fetchFirstWorkingEndpoint([
+            `/anime/${id}/episodes`,
+            `/episodes/${id}`,
+            `/title/${id}/episodes`,
+          ]);
+          episodes = Array.isArray(eps) ? eps : getAny(eps, ['episodes', 'results', 'data']) || [];
+        } catch (e) { /* optional */ }
+      }
+
+      return { ...base, episodes };
+    }
+
+    /***********************
+     * RENDERING           *
+     ***********************/
+    const grid = $('#grid');
+    const loading = $('#loading');
+    const empty = $('#empty');
+    const errorBox = $('#error');
+    const errorMsg = $('#errorMsg');
+    const pager = $('#pager');
+    const pageInfo = $('#pageInfo');
+    const prevPageBtn = $('#prevPage');
+    const nextPageBtn = $('#nextPage');
+
+    let state = {
+      mode: 'feed',   // 'feed' | 'search'
+      feed: 'trending',
+      query: '',
+      page: 1,
+      list: [],
+      total: undefined
+    };
+
+    function showLoading(on) {
+      loading.classList.toggle('hidden', !on);
+      errorBox.classList.add('hidden');
+      empty.classList.add('hidden');
+    }
+
+    function showError(msg) {
+      errorMsg.textContent = msg || 'Something went wrong.';
+      errorBox.classList.remove('hidden');
+    }
+
+    function renderList(items) {
+      grid.innerHTML = '';
+      if (!items.length) {
+        empty.classList.remove('hidden');
+        pager.classList.add('hidden');
+        return;
+      }
+      empty.classList.add('hidden');
+
+      const cards = items.map(item => {
+        const fallbackImg = 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(`
+          <svg xmlns="http://www.w3.org/2000/svg" width="400" height="600">
+            <rect width="100%" height="100%" fill="#222"/>
+            <text x="50%" y="50%" fill="#999" font-size="20" text-anchor="middle">No Image</text>
+          </svg>`);
+        const img = item.image || fallbackImg;
+        const metaBits = [
+          item.type ? item.type : null,
+          item.year ? item.year : null,
+          item.episodes ? `${item.episodes} eps` : null
+        ].filter(Boolean).join(' • ');
+
+        return html`
+          <article class="card" data-id="${item.id || ''}">
+            <div class="card-media">
+              <img loading="lazy" src="${img}" alt="${item.title}" />
+              <button class="card-quick" title="Details">Details</button>
+            </div>
+            <div class="card-body">
+              <h3 class="card-title" title="${item.title}">${item.title}</h3>
+              <p class="card-meta">${metaBits}</p>
+            </div>
+          </article>
+        `;
+      }).join('');
+
+      grid.insertAdjacentHTML('beforeend', cards);
+      pager.classList.remove('hidden');
+
+      // Card click handlers
+      $$('.card').forEach(card => {
+        const id = card.getAttribute('data-id');
+        const img = card.querySelector('img');
+        const btn = card.querySelector('.card-quick');
+        const open = () => openDrawer(id, img?.src);
+
+        card.addEventListener('click', (e) => {
+          if (e.target === btn) { open(); }
+          else if (e.target.closest('.card-media') || e.target.closest('.card-body')) { open(); }
+        });
+      });
+    }
+
+    /***********************
+     * DRAWER (DETAILS)    *
+     ***********************/
+    const drawer = $('#drawer');
+    const drawerBackdrop = $('#drawerBackdrop');
+    const drawerClose = $('#drawerClose');
+    const drawerTitle = $('#drawerTitle');
+    const drawerMeta = $('#drawerMeta');
+    const drawerDesc = $('#drawerDesc');
+    const drawerImage = $('#drawerImage');
+    const drawerTags = $('#drawerTags');
+    const drawerEpisodes = $('#drawerEpisodes');
+
+    function closeDrawer() {
+      drawer.setAttribute('aria-hidden', 'true');
+      document.body.classList.remove('no-scroll');
+    }
+    drawerBackdrop.addEventListener('click', closeDrawer);
+    drawerClose.addEventListener('click', closeDrawer);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
+
+    async function openDrawer(id, fallbackImg) {
+      if (!id) return;
+      drawer.setAttribute('aria-hidden', 'false');
+      document.body.classList.add('no-scroll');
+      drawerTitle.textContent = 'Loading…';
+      drawerMeta.textContent = '';
+      drawerDesc.textContent = '';
+      drawerImage.src = fallbackImg || '';
+      drawerTags.innerHTML = '';
+      drawerEpisodes.innerHTML = '';
+
+      try {
+        const info = await getAnimeInfo(id);
+        drawerTitle.textContent = info.title || 'Untitled';
+        drawerImage.src = info.image || fallbackImg || '';
+        const metaBits = [
+          info.type || '',
+          info.status || '',
+          info.year || '',
+          info.episodes ? `${info.episodes} eps` : ''
+        ].filter(Boolean).join(' • ');
+        drawerMeta.textContent = metaBits;
+        drawerDesc.textContent = (info.description || '').replace(/<[^>]*>/g, '').slice(0, 800);
+
+        // Tags/genres
+        const genres = Array.isArray(info.genres) ? info.genres : [];
+        drawerTags.innerHTML = genres.map(g => `<span class="tag">${g}</span>`).join('');
+
+        // Episodes (if available)
+        if (Array.isArray(info.episodes) && info.episodes.length) {
+          const epItems = info.episodes.slice(0, 30).map((ep, idx) => {
+            const num = getAny(ep, ['number', 'episode', 'id', 'index']) ?? (idx + 1);
+            const title = getAny(ep, ['title', 'name']) || `Episode ${num}`;
+            return `<button class="ep">${num}. ${title}</button>`;
+          }).join('');
+          drawerEpisodes.innerHTML = `
+            <h4>Episodes</h4>
+            <div class="ep-list">${epItems}</div>
+            <p class="muted">(* Wire up episode playback here once you know the stream endpoint.)</p>
+          `;
+        } else {
+          drawerEpisodes.innerHTML = '';
+        }
+      } catch (err) {
+        drawerTitle.textContent = 'Details unavailable';
+        drawerDesc.textContent = 'Could not load this title. You may need to adjust the info endpoint paths in the code.';
+      }
+    }
+
+    /***********************
+     * CONTROLLER          *
+     ***********************/
+    async function loadFeed() {
+      const { mode, feed, page, query } = state;
+      showLoading(true);
+      try {
+        let res;
+        if (mode === 'feed') {
+          $('#sectionTitle').textContent = feedLabel(feed);
+          res = await getFeed(feed, page);
+        } else {
+          $('#sectionTitle').textContent = `Search: “${query}”`;
+          res = await searchAnime(query, page);
+        }
+        state.list = res.list;
+        renderList(state.list);
+        pageInfo.textContent = `Page ${state.page}`;
+        prevPageBtn.disabled = state.page <= 1;
+        showLoading(false);
+      } catch (e) {
+        showLoading(false);
+        showError(e.message || 'Failed to load data.');
+      }
+    }
+
+    function feedLabel(feed) {
+      return ({
+        trending: 'Trending',
+        popular: 'Popular',
+        top: 'Top Rated',
+        airing: 'Airing'
+      })[feed] || 'Discover';
+    }
+
+    // Search
+    const searchForm = $('#searchForm');
+    const searchInput = $('#searchInput');
+    searchForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = searchInput.value.trim();
+      state.mode = q ? 'search' : 'feed';
+      state.query = q;
+      state.page = 1;
+      loadFeed();
+    });
+
+    // Feed chips
+    $$('.chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.mode = 'feed';
+        state.feed = btn.dataset.feed;
+        state.page = 1;
+        loadFeed();
+      });
+    });
+
+    // Pager
+    prevPageBtn.addEventListener('click', () => {
+      if (state.page > 1) { state.page--; loadFeed(); }
+    });
+    nextPageBtn.addEventListener('click', () => {
+      state.page++; loadFeed();
+    });
+
+    // Initial load
+    loadFeed();
+  </script>
+</body>
+</html>
